@@ -227,6 +227,8 @@
   var form = document.getElementById('enquire-form');
   if (!form || !window.fetch) return;
   var status = document.getElementById('form-status');
+  var loadedAt = Date.now();
+  var MIN_FILL_MS = 3000;
   function showError(text, el) {
     status.className = 'form-status err';
     status.textContent = text;
@@ -242,12 +244,140 @@
     if (/^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(\/\S*)?$/i.test(compact)) return true;
     return false;
   }
+
+  /* --- Anti-spam v2 (preview) --- */
+  // Web links anywhere in a text field: http://, https://, www., or domain.tld/path (e.g. tau.lu/6280f2321, bit.ly/abc).
+  // Email addresses (name@example.com) and ordinary punctuation ("e.g.", "Mr. Smith", "10.50") are not links.
+  var LINK_RE = /(https?:\/\/|\bwww\.[a-z0-9-]|\b(?!e\.g\b|i\.e\b)[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.[a-z]{2,24}\/[^\s\/]|\b[a-z0-9-]+\.(?:com|net|org|info|biz|xyz|top|online|site|club|shop|live|link|ly|lu|ru|cn)\b(?!\/))/i;
+  function hasLink(text) {
+    var t = String(text || '');
+    // Drop email addresses before looking for links, so a visitor's own email in the message is fine.
+    t = t.replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, ' ');
+    return LINK_RE.test(t);
+  }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function todayLocal() {
+    var d = new Date();
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  }
+  function todayISO() {
+    var d = todayLocal();
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
+  var MONTHS = { jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2, apr: 3, april: 3, may: 4, jun: 5, june: 5,
+    jul: 6, july: 6, aug: 7, august: 7, sep: 8, sept: 8, september: 8, oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11 };
+  function makeDate(y, m, d) {
+    if (m < 0 || m > 11 || d < 1 || d > 31) return null;
+    var dt = new Date(y, m, d);
+    if (dt.getFullYear() !== y || dt.getMonth() !== m || dt.getDate() !== d) return null;
+    return dt;
+  }
+  // True if the text mentions a calendar date, month or year that is already in the past.
+  function hasPastDate(text) {
+    var t = String(text || '');
+    if (!t.trim()) return false;
+    var today = todayLocal();
+    var thisYear = today.getFullYear();
+    var found = [];
+    var m;
+    // 1980-10-10 or 1980/10/10
+    var iso = /\b(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})\b/g;
+    while ((m = iso.exec(t))) { var a = makeDate(+m[1], +m[2] - 1, +m[3]); found.push(a ? { date: a } : { year: +m[1] }); }
+    t = t.replace(iso, ' ');
+    // 10/10/1980, 10.10.1980, 10-10-1980 (day first, as written in Britain)
+    var dmy = /\b(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4})\b/g;
+    while ((m = dmy.exec(t))) {
+      var b = makeDate(+m[3], +m[2] - 1, +m[1]) || makeDate(+m[3], +m[1] - 1, +m[2]);
+      found.push(b ? { date: b } : { year: +m[3] });
+    }
+    t = t.replace(dmy, ' ');
+    // 10 October 1980, 10th Oct 1980
+    var dMy = /\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?,?\s+(\d{4})\b/gi;
+    while ((m = dMy.exec(t))) { var c = makeDate(+m[3], MONTHS[m[2].toLowerCase()], +m[1]); found.push(c ? { date: c } : { year: +m[3] }); }
+    t = t.replace(dMy, ' ');
+    // October 10, 1980 / Oct 10 1980
+    var Mdy = /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/gi;
+    while ((m = Mdy.exec(t))) { var e = makeDate(+m[3], MONTHS[m[1].toLowerCase()], +m[2]); found.push(e ? { date: e } : { year: +m[3] }); }
+    t = t.replace(Mdy, ' ');
+    // October 1980 / Oct 1980
+    var My = /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?,?\s+(\d{4})\b/gi;
+    while ((m = My.exec(t))) { found.push({ monthEnd: new Date(+m[2], MONTHS[m[1].toLowerCase()] + 1, 0) }); }
+    t = t.replace(My, ' ');
+    // A bare year, e.g. "1980" or "in 2019"
+    var yr = /\b(19\d{2}|20\d{2})\b/g;
+    while ((m = yr.exec(t))) { found.push({ year: +m[1] }); }
+    for (var i = 0; i < found.length; i++) {
+      var f = found[i];
+      if (f.date && f.date < today) return true;
+      if (f.monthEnd && f.monthEnd < today) return true;
+      if (f.year && f.year < thisYear) return true;
+    }
+    return false;
+  }
+  // Any date picker: earliest choice is today. Year dropdowns: past years cannot be chosen.
+  (function () {
+    var iso = todayISO();
+    Array.prototype.forEach.call(form.querySelectorAll('input[type="date"]'), function (el) {
+      if (!el.min || el.min < iso) el.min = iso;
+    });
+    var thisYear = todayLocal().getFullYear();
+    Array.prototype.forEach.call(form.querySelectorAll('select'), function (sel) {
+      if (!/year/i.test((sel.name || '') + ' ' + (sel.id || ''))) return;
+      Array.prototype.forEach.call(sel.options, function (o) {
+        if (/^\d{4}$/.test(o.value) && +o.value < thisYear) o.disabled = true;
+      });
+    });
+  })();
+  function chosenPastYear() {
+    var thisYear = todayLocal().getFullYear();
+    var picked = form.querySelectorAll('input[name="year"]:checked, select[name*="year" i]');
+    for (var i = 0; i < picked.length; i++) {
+      var v = picked[i].value;
+      if (/^\d{4}$/.test(v) && +v < thisYear) return picked[i];
+    }
+    return null;
+  }
+
   form.addEventListener('submit', function (e) {
     e.preventDefault();
     if (form._honey && form._honey.value) return;
     var msgEl = document.getElementById('message');
     var msg = (msgEl && msgEl.value) ? msgEl.value.trim() : '';
     var words = msg.split(/\s+/).filter(Boolean);
+    var datesEl = document.getElementById('dates');
+
+    var problems = [];
+    var tooFast = Date.now() - loadedAt < MIN_FILL_MS;
+
+    // 2. Web links in the message or any other text field (not the email box).
+    var linkField = null;
+    Array.prototype.forEach.call(form.querySelectorAll('textarea, input[type="text"]'), function (el) {
+      if (!linkField && el.name !== '_honey' && hasLink(el.value)) linkField = el;
+    });
+    if (linkField) problems.push('Please don’t include web links in your message. Just tell us in your own words what you would like to know.');
+
+    // 3. Dates in the past (preferred dates box, any date picker, or a past year choice).
+    var pastField = null;
+    if (datesEl && hasPastDate(datesEl.value)) pastField = datesEl;
+    Array.prototype.forEach.call(form.querySelectorAll('input[type="date"]'), function (el) {
+      if (!pastField && el.value && el.value < todayISO()) pastField = el;
+    });
+    var pastYear = chosenPastYear();
+    if (!pastField && pastYear) pastField = pastYear;
+    if (pastField) problems.push('The date you mentioned seems to be in the past. Please give a date from today onwards, or write ‘any time’ if you are flexible.');
+
+    if (problems.length) {
+      showError(problems.join(' '), linkField || pastField);
+      return;
+    }
+
+    // 1. Sent too quickly after the page loaded (instant bots).
+    if (tooFast) {
+      showError('Please take a moment before sending your message.', msgEl);
+      return;
+    }
+
+    // Existing checks (kept as they were).
     if (isThinMessage(msg)) {
       showError('Please write a short message in your own words, not just a phone number or a web address. You can put your number in the phone box above.', msgEl);
       return;
@@ -257,6 +387,7 @@
       return;
     }
     var btn = form.querySelector('button[type=submit]');
+
     btn.disabled = true; status.className = 'form-status'; status.textContent = 'Sending…';
     fetch('https://formsubmit.co/ajax/bananas4beading@icloud.com', {
       method: 'POST', headers: { 'Accept': 'application/json' }, body: new FormData(form)
